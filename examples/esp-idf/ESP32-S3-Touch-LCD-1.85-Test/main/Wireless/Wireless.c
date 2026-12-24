@@ -1,69 +1,74 @@
 #include "Wireless.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_netif.h"
+#include <stdatomic.h>
 
 uint16_t BLE_NUM = 0;
-uint16_t WIFI_NUM = 0;
-bool Scan_finish = 0;
+static const char *TAG = "Wireless";
+static atomic_int result = WIFI_SCAN_PENDING;
 
-bool WiFi_Scan_Finish = 0;
-bool BLE_Scan_Finish = 0;
-void Wireless_Init(void)
+int Wireless_Result(void)
 {
-    // Initialize NVS.
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK( ret );
-    // WiFi
-    xTaskCreatePinnedToCore(
-        WIFI_Init, 
-        "WIFI task",
-        4096, 
-        NULL, 
-        1, 
-        NULL, 
-        0);
-    // // BLE
-    // xTaskCreatePinnedToCore(
-    //     BLE_Init, 
-    //     "BLE task",
-    //     4096, 
-    //     NULL, 
-    //     2, 
-    //     NULL, 
-    //     0);
+    return atomic_load(&result);
 }
 
-void WIFI_Init(void *arg)
+static void scan_task(void *arg)
 {
-    esp_netif_init();                                                     
-    esp_event_loop_create_default();                                      
-    esp_netif_create_default_wifi_sta();                                 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();                 
-    esp_wifi_init(&cfg);                                      
-    esp_wifi_set_mode(WIFI_MODE_STA);              
-    esp_wifi_start();                            
-
-    WIFI_NUM = WIFI_Scan();
-    printf("WIFI:%d\r\n",WIFI_NUM);
-    
+    bool initialized = false, started = false;
+    uint16_t count = 0;
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    // This demo only counts APs. No connection, DHCP or saved credentials.
+    cfg.nvs_enable = false;
+    // Keep RX at the configured BA window. Passive scans have no data traffic.
+    if (cfg.static_rx_buf_num > cfg.rx_ba_win && cfg.rx_ba_win >= 6) {
+        cfg.static_rx_buf_num = cfg.rx_ba_win;
+    }
+    if (cfg.static_tx_buf_num > 4) {
+        cfg.static_tx_buf_num = 4;
+    }
+    wifi_scan_config_t scan = { .scan_type = WIFI_SCAN_TYPE_PASSIVE };
+    esp_err_t ret = nvs_flash_init();
+    ESP_GOTO_ON_ERROR(ret, done, TAG, "nvs_flash_init");
+    ESP_GOTO_ON_ERROR(esp_netif_init(), done, TAG, "esp_netif_init");
+    ret = esp_event_loop_create_default();
+    if (ret != ESP_ERR_INVALID_STATE) {
+        ESP_GOTO_ON_ERROR(ret, done, TAG, "event loop");
+    }
+    ESP_GOTO_ON_ERROR(esp_wifi_init(&cfg), done, TAG, "esp_wifi_init");
+    initialized = true;
+    ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), done, TAG, "set mode");
+    ESP_GOTO_ON_ERROR(esp_wifi_start(), done, TAG, "esp_wifi_start");
+    started = true;
+    ESP_GOTO_ON_ERROR(esp_wifi_scan_start(&scan, true), done, TAG, "scan start");
+    ESP_GOTO_ON_ERROR(esp_wifi_scan_get_ap_num(&count), done, TAG, "AP count");
+    ESP_LOGI(TAG, "WIFI: %u", (unsigned)count);
+done:
+    if (started) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_clear_ap_list());
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
+    }
+    if (initialized) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Scan failed: %s", esp_err_to_name(ret));
+    }
+    atomic_store(&result, ret == ESP_OK ? (int)count : WIFI_SCAN_FAILED);
     vTaskDelete(NULL);
 }
-uint16_t WIFI_Scan(void)
-{
-    uint16_t ap_count = 0;
-    esp_wifi_scan_start(NULL, true);
-    ESP_ERROR_CHECK(esp_wifi_scan_get_ap_num(&ap_count));
-    esp_wifi_scan_stop();
-    WiFi_Scan_Finish =1;
-    if(BLE_Scan_Finish == 1)
-        Scan_finish = 1;
-    if(WiFi_Scan_Finish == 1)
-        Scan_finish = 1;
-    return ap_count;
-}
 
+void Wireless_Init(void)
+{
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    ESP_LOGI(TAG, "Before scan: internal free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_largest_free_block(caps));
+    if (xTaskCreatePinnedToCore(scan_task, "wifi_scan", 6144, NULL, 1, NULL, 0) != pdPASS) {
+        ESP_LOGE(TAG, "Cannot create scan task");
+        atomic_store(&result, WIFI_SCAN_FAILED);
+    }
+}
 
 #define GATTC_TAG "GATTC_TAG"
 #define SCAN_DURATION 5  
@@ -212,8 +217,5 @@ uint16_t BLE_Scan(void)
     printf("Stopping BLE scan...\n");
     // ESP_ERROR_CHECK(esp_ble_gap_stop_scanning());
     ESP_ERROR_CHECK(esp_ble_dtm_stop());
-    BLE_Scan_Finish = 1;
-    if(WiFi_Scan_Finish == 1)
-        Scan_finish = 1;
     return BLE_NUM;
 }

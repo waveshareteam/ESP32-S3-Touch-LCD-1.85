@@ -12,7 +12,6 @@
 
 void Driver_Loop(void *parameter)
 {
-    Wireless_Init();
     while(1)
     {
         QMI8658_Loop();
@@ -43,6 +42,7 @@ void Driver_Init(void)
 }
 void app_main(void)
 {
+    ESP_LOGI("boot", "reset_reason=%d", (int)esp_reset_reason());
     Driver_Init();
 
     SD_Init();
@@ -54,6 +54,7 @@ void app_main(void)
 
 // /********************* Demo *********************/
     Lvgl_Example1();
+    Wireless_Init();
     // lv_demo_widgets();
     // lv_demo_keypad_encoder();
     // lv_demo_benchmark();
